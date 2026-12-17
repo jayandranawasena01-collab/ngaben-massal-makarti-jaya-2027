@@ -1,0 +1,535 @@
+/**
+ * ============================================================================
+ * SISTEM PENDAFTARAN ONLINE KARYA NGABEN MASSAL - Backend (Code.gs)
+ * Terhubung dengan Index.html (versi dengan NIK, panel panitia & verifikasi)
+ * ============================================================================
+ * Alur:
+ *  1. Pendaftar submit form  -> baris baru di "Data_Pendaftaran" (Menunggu Verifikasi)
+ *  2. Panitia klik "Sahkan" di web (atau ubah status di sheet) -> Terverifikasi
+ *  3. Otomatis disalin ke "Data_Terverifikasi" (1 baris per Sawa)
+ *  4. Ditolak / dikembalikan / dihapus -> otomatis dibersihkan dari sheet verifikasi
+ */
+
+const CONFIG = {
+  NAMA_SHEET: 'Data_Pendaftaran',
+  NAMA_SHEET_VERIFIKASI: 'Data_Terverifikasi',
+  JUDUL_WEB: 'Karya Agung Ngaben Massal & Atma Wedana',
+  // HARUS sama dengan PANITIA_CREDENTIALS di Index.html
+  PANITIA_USER: 'Makartijaya2027',
+  PANITIA_PASS: '2311',
+  KOL_STATUS: 11,   // K
+  KOL_CATATAN: 12,  // L
+  KOL_JSON: 13      // M (data lengkap, disembunyikan)
+};
+
+const STATUS_KE_TEKS = { pending: 'Menunggu Verifikasi', verified: 'Terverifikasi', rejected: 'Ditolak' };
+const TEKS_KE_STATUS = { 'Menunggu Verifikasi': 'pending', 'Terverifikasi': 'verified', 'Ditolak': 'rejected' };
+
+const HEADER_PENDAFTARAN = [
+  'No. Registrasi', 'Waktu Daftar', 'Nama Penanggung Jawab', 'No. WhatsApp', 'NIK',
+  'Alamat / Banjar', 'Jumlah Sawa', 'Rincian Sawa & Paket Punia', 'Total Punia (Rp)',
+  'Metode Pembayaran', 'Status Verifikasi', 'Catatan Panitia', 'Data Lengkap (JSON)'
+];
+const HEADER_VERIFIKASI = [
+  'No. Registrasi', 'Waktu Verifikasi', 'Nama Penanggung Jawab', 'No. WhatsApp', 'NIK',
+  'Alamat / Banjar', 'No. Urut Sawa', 'Nama Sawa / Almarhum', 'Tanggal Wafat', 'Status Sawa',
+  'Hubungan', 'Paket Punia', 'Punia (Rp)', 'Metode Pembayaran', 'Verifikator', 'Catatan Panitia'
+];
+
+/* ============================ HALAMAN WEB ================================= */
+function doGet(e) {
+  setupDatabase();
+  setupSheetVerifikasi_();
+  return HtmlService.createTemplateFromFile('Index')
+    .evaluate()
+    .setTitle(CONFIG.JUDUL_WEB)
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1')
+    .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+}
+
+/* ============================ SETUP SHEET ================================= */
+function setupDatabase() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(CONFIG.NAMA_SHEET);
+  if (!sheet) sheet = ss.insertSheet(CONFIG.NAMA_SHEET);
+
+  const sudahBenar = String(sheet.getRange(1, 5).getValue()) === 'NIK' &&
+                     String(sheet.getRange(1, CONFIG.KOL_JSON).getValue()) === HEADER_PENDAFTARAN[12];
+  if (!sudahBenar) {
+    tulisHeader_(sheet, HEADER_PENDAFTARAN, '#4A0E17',
+      [160, 160, 210, 145, 160, 230, 110, 340, 150, 200, 160, 260, 120]);
+  }
+  sheet.hideColumns(CONFIG.KOL_JSON);
+  return sheet;
+}
+
+function setupSheetVerifikasi_() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(CONFIG.NAMA_SHEET_VERIFIKASI);
+  if (!sheet) sheet = ss.insertSheet(CONFIG.NAMA_SHEET_VERIFIKASI);
+
+  if (String(sheet.getRange(1, 5).getValue()) !== 'NIK' ||
+      String(sheet.getRange(1, 16).getValue()) !== HEADER_VERIFIKASI[15]) {
+    if (sheet.getLastRow() > 1) sheet.deleteRows(2, sheet.getLastRow() - 1);
+    tulisHeader_(sheet, HEADER_VERIFIKASI, '#14532D',
+      [160, 160, 210, 145, 160, 230, 100, 230, 120, 190, 130, 220, 130, 200, 160, 260]);
+  }
+  return sheet;
+}
+
+function tulisHeader_(sheet, headers, warna, lebar) {
+  sheet.getRange(1, 1, 1, headers.length).setValues([headers])
+    .setBackground(warna).setFontColor('#FFFFFF').setFontWeight('bold')
+    .setHorizontalAlignment('center').setVerticalAlignment('middle');
+  sheet.setRowHeight(1, 36);
+  sheet.setFrozenRows(1);
+  lebar.forEach((w, i) => sheet.setColumnWidth(i + 1, w));
+}
+
+/* ====================== API UNTUK Index.html (google.script.run) ========== */
+
+/** PUBLIK: pendaftar baru. Selalu disimpan sebagai "Menunggu Verifikasi". */
+function kirimPendaftaranBaru(reg) {
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const sheet = setupDatabase();
+    const r = sanitasiReg_(reg);
+    if (!r.regNo || !r.picName || r.sawaList.length === 0) {
+      return { success: false, message: 'Data pendaftaran tidak lengkap.' };
+    }
+    if (cariBaris_(sheet, r.regNo) > 0) {
+      return { success: true, duplicate: true, message: 'Pendaftaran sudah tercatat.' };
+    }
+    r.status = 'pending'; r.verified = false; r.verificationInfo = null; r.rejectionInfo = null;
+    tulisBaris_(sheet, 0, r);
+    return { success: true, message: 'Pendaftaran tersimpan di Spreadsheet.' };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** PUBLIK: cek status pendaftaran milik sendiri (hanya status, tanpa data pribadi). */
+function ambilStatusPendaftaran(daftarRegNo) {
+  try {
+    const sheet = setupDatabase();
+    const lastRow = sheet.getLastRow();
+    if (lastRow <= 1 || !Array.isArray(daftarRegNo)) return { success: true, data: [] };
+    const minta = {};
+    daftarRegNo.forEach(n => { minta[String(n).trim()] = true; });
+    const hasil = [];
+    sheet.getRange(2, 1, lastRow - 1, CONFIG.KOL_JSON).getValues().forEach(row => {
+      if (!minta[String(row[0]).trim()]) return;
+      const r = regDariBaris_(row);
+      hasil.push({ regNo: r.regNo, status: r.status, verified: r.verified,
+                   verificationInfo: r.verificationInfo, rejectionInfo: r.rejectionInfo });
+    });
+    return { success: true, data: hasil };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+/** PANITIA: simpan/ubah satu pendaftar (termasuk status Sahkan / Tolak). */
+function panitiaSimpan(auth, reg) {
+  if (!cekPanitia_(auth)) return { success: false, message: 'Akses ditolak: login panitia tidak valid.' };
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const sheet = setupDatabase();
+    const r = sanitasiReg_(reg);
+    if (!r.regNo) return { success: false, message: 'Nomor registrasi kosong.' };
+    const baris = tulisBaris_(sheet, cariBaris_(sheet, r.regNo), r);
+    sinkronkanBaris_(sheet, baris);
+    return { success: true, message: r.status === 'verified'
+      ? 'Tersimpan & masuk ke sheet ' + CONFIG.NAMA_SHEET_VERIFIKASI : 'Tersimpan di Spreadsheet.' };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * PANITIA: sinkron dua arah. (1) Masukkan data lokal yang belum ada di server
+ * (migrasi data lama), (2) kembalikan seluruh data server (sumber kebenaran).
+ */
+function panitiaSinkron(auth, regLokal) {
+  if (!cekPanitia_(auth)) return { success: false, message: 'Akses ditolak: login panitia tidak valid.' };
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+    const sheet = setupDatabase();
+    setupSheetVerifikasi_();
+
+    if (Array.isArray(regLokal)) {
+      regLokal.forEach(item => {
+        const r = sanitasiReg_(item);
+        if (!r.regNo || !r.picName || r.sawaList.length === 0) return;
+        if (cariBaris_(sheet, r.regNo) > 0) return; // jangan timpa data server
+        const baris = tulisBaris_(sheet, 0, r);
+        sinkronkanBaris_(sheet, baris);
+      });
+    }
+
+    rekonsiliasi_(); // pastikan Data_Terverifikasi selalu cocok
+
+    const lastRow = sheet.getLastRow();
+    const data = lastRow > 1
+      ? sheet.getRange(2, 1, lastRow - 1, CONFIG.KOL_JSON).getValues().map(regDariBaris_).reverse()
+      : [];
+    return { success: true, data: data };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function panitiaHapus(auth, regNo) {
+  if (!cekPanitia_(auth)) return { success: false, message: 'Akses ditolak: login panitia tidak valid.' };
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const sheet = setupDatabase();
+    hapusDariVerifikasi_(regNo);
+    const baris = cariBaris_(sheet, regNo);
+    if (baris > 0) sheet.deleteRow(baris);
+    return { success: true, message: 'Data dihapus dari Spreadsheet.' };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function panitiaHapusSemua(auth) {
+  if (!cekPanitia_(auth)) return { success: false, message: 'Akses ditolak: login panitia tidak valid.' };
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+    const sheet = setupDatabase();
+    const sheetV = setupSheetVerifikasi_();
+    if (sheet.getLastRow() > 1) sheet.deleteRows(2, sheet.getLastRow() - 1);
+    if (sheetV.getLastRow() > 1) sheetV.deleteRows(2, sheetV.getLastRow() - 1);
+    return { success: true, message: 'Seluruh data dihapus dari Spreadsheet.' };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ===================== JADWAL PUNCAK KARYA (HITUNG MUNDUR) ================ */
+const KUNCI_JADWAL_PUNCAK = 'JADWAL_PUNCAK_ISO';
+
+/** PUBLIK: ambil tanggal & jam mulai puncak karya (format ISO, WIB). Kosong = belum pernah diubah panitia. */
+function ambilJadwalPuncak() {
+  try {
+    const iso = PropertiesService.getScriptProperties().getProperty(KUNCI_JADWAL_PUNCAK) || '';
+    return { success: true, iso: iso };
+  } catch (err) {
+    return { success: false, message: err.message };
+  }
+}
+
+/** PANITIA: simpan tanggal & jam mulai puncak karya. Format: YYYY-MM-DDTHH:mm:00+07:00 */
+function panitiaSimpanJadwal(auth, iso) {
+  if (!cekPanitia_(auth)) return { success: false, message: 'Akses ditolak: login panitia tidak valid.' };
+  try {
+    iso = teks_(iso);
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+07:00$/.test(iso) || isNaN(Date.parse(iso))) {
+      return { success: false, message: 'Format tanggal & jam tidak valid.' };
+    }
+    PropertiesService.getScriptProperties().setProperty(KUNCI_JADWAL_PUNCAK, iso);
+    return { success: true, iso: iso, message: 'Jadwal puncak karya tersimpan.' };
+  } catch (err) {
+    return { success: false, message: 'Kesalahan sistem: ' + err.message };
+  }
+}
+
+/* ============================ HELPER DATA ================================= */
+function cekPanitia_(auth) {
+  return !!auth && String(auth.username).trim() === CONFIG.PANITIA_USER &&
+         String(auth.password).trim() === CONFIG.PANITIA_PASS;
+}
+
+function teks_(v) { return v === undefined || v === null ? '' : String(v).trim(); }
+
+function sanitasiReg_(reg) {
+  reg = reg || {};
+  const sawaList = (Array.isArray(reg.sawaList) ? reg.sawaList : []).map(s => ({
+    name: teks_(s.name), deathDate: teks_(s.deathDate), packageId: teks_(s.packageId),
+    packageName: teks_(s.packageName) || 'Paket Upacara', price: Number(s.price) || 0,
+    sawaStatus: teks_(s.sawaStatus), relation: teks_(s.relation)
+  }));
+  const status = ['pending', 'verified', 'rejected'].indexOf(reg.status) > -1 ? reg.status : 'pending';
+  return {
+    regNo: teks_(reg.regNo),
+    createdAt: teks_(reg.createdAt) || waktuSekarang_(),
+    picName: teks_(reg.picName), nik: teks_(reg.nik), whatsapp: teks_(reg.whatsapp),
+    banjar: teks_(reg.banjar), notes: teks_(reg.notes), paymentMethod: teks_(reg.paymentMethod),
+    sawaList: sawaList,
+    totalPunia: sawaList.reduce((a, s) => a + s.price, 0),
+    status: status,
+    verified: status === 'verified',
+    verificationInfo: status === 'verified' ? (reg.verificationInfo || null) : null,
+    rejectionInfo: status === 'rejected' ? (reg.rejectionInfo || null) : null
+  };
+}
+
+function catatanDariReg_(r) {
+  if (r.status === 'verified') {
+    const v = r.verificationInfo || {};
+    return ['Metode: ' + (v.method || '-'), 'Petugas: ' + (v.officer || '-'), v.note].filter(Boolean).join(' | ');
+  }
+  if (r.status === 'rejected') {
+    const j = r.rejectionInfo || {};
+    return 'Ditolak: ' + (j.reason || '-') + (j.note ? ' - ' + j.note : '');
+  }
+  return r.notes || '-';
+}
+
+/** Tulis / perbarui satu baris di Data_Pendaftaran. rowNum 0 = baris baru. Return nomor baris. */
+function tulisBaris_(sheet, rowNum, r) {
+  const target = rowNum > 0 ? rowNum : sheet.getLastRow() + 1;
+  const rincian = r.sawaList.map((s, i) =>
+    `${i + 1}. ${s.name} (${s.sawaStatus || '-'}, Wafat: ${s.deathDate || '-'}) - ${s.packageName} [Rp ${formatRupiah_(s.price)}]`
+  ).join('\n');
+
+  const values = [[
+    r.regNo, r.createdAt, r.picName, r.whatsapp, r.nik, r.banjar, r.sawaList.length,
+    rincian, r.totalPunia, r.paymentMethod, STATUS_KE_TEKS[r.status], catatanDariReg_(r),
+    JSON.stringify(r)
+  ]];
+
+  sheet.getRange(target, 4, 1, 2).setNumberFormat('@'); // WA & NIK sebagai teks (angka 0 depan aman)
+  sheet.getRange(target, 1, 1, values[0].length).setValues(values)
+    .setVerticalAlignment('top').setWrap(true);
+  sheet.getRange(target, 1).setHorizontalAlignment('center').setFontWeight('bold');
+  sheet.getRange(target, 7).setHorizontalAlignment('center');
+  sheet.getRange(target, 9).setNumberFormat('#,##0').setHorizontalAlignment('right');
+  sheet.getRange(target, CONFIG.KOL_STATUS).setDataValidation(
+    SpreadsheetApp.newDataValidation()
+      .requireValueInList(Object.keys(TEKS_KE_STATUS), true).setAllowInvalid(false).build());
+  warnaiStatus_(sheet.getRange(target, CONFIG.KOL_STATUS), STATUS_KE_TEKS[r.status]);
+  return target;
+}
+
+function cariBaris_(sheet, regNo) {
+  const lastRow = sheet.getLastRow();
+  if (lastRow <= 1) return 0;
+  const codes = sheet.getRange(2, 1, lastRow - 1, 1).getValues().flat();
+  const idx = codes.findIndex(c => String(c).trim() === String(regNo).trim());
+  return idx === -1 ? 0 : idx + 2;
+}
+
+/** Bentuk objek pendaftaran dari satu baris sheet. Kolom Status (K) adalah sumber kebenaran. */
+function regDariBaris_(row) {
+  let r = null;
+  try { if (row[CONFIG.KOL_JSON - 1]) r = JSON.parse(row[CONFIG.KOL_JSON - 1]); } catch (e) { r = null; }
+
+  if (!r) { // baris yang diisi manual di sheet
+    r = {
+      regNo: teks_(row[0]), createdAt: teks_(row[1]), picName: teks_(row[2]),
+      whatsapp: teks_(row[3]), nik: teks_(row[4]), banjar: teks_(row[5]),
+      sawaList: parseRincian_(row[7]), totalPunia: Number(row[8]) || 0,
+      paymentMethod: teks_(row[9]), notes: '', verificationInfo: null, rejectionInfo: null
+    };
+  }
+
+  const status = TEKS_KE_STATUS[teks_(row[CONFIG.KOL_STATUS - 1])] || 'pending';
+  r.status = status;
+  r.verified = status === 'verified';
+
+  if (status === 'verified') {
+    r.rejectionInfo = null;
+    if (!r.verificationInfo) {
+      r.verificationInfo = { verifiedAt: waktuSekarang_(), method: 'Verifikasi via Spreadsheet',
+                             officer: 'Panitia', note: teks_(row[CONFIG.KOL_CATATAN - 1]) };
+    }
+  } else if (status === 'rejected') {
+    r.verificationInfo = null;
+    if (!r.rejectionInfo) {
+      r.rejectionInfo = { rejectedAt: waktuSekarang_(), reason: 'Ditolak via Spreadsheet',
+                          note: teks_(row[CONFIG.KOL_CATATAN - 1]) };
+    }
+  } else {
+    r.verificationInfo = null; r.rejectionInfo = null;
+  }
+  return r;
+}
+
+function parseRincian_(teksRincian) {
+  const hasil = [];
+  const re = /^\d+\.\s*(.+?)\s*\((.*?),\s*Wafat:\s*(.*?)\)\s*-\s*(.+?)\s*\[Rp\s*([\d.,]+)\]\s*$/;
+  String(teksRincian || '').split('\n').forEach(line => {
+    const m = line.match(re);
+    if (m) hasil.push({ name: m[1], sawaStatus: m[2], deathDate: m[3] === '-' ? '' : m[3],
+                        packageName: m[4], price: Number(m[5].replace(/[.,]/g, '')) || 0,
+                        relation: '', packageId: '' });
+  });
+  return hasil;
+}
+
+/* ================= SINKRONISASI KE Data_Terverifikasi ===================== */
+function sinkronkanBaris_(sheet, rowNum) {
+  const row = sheet.getRange(rowNum, 1, 1, CONFIG.KOL_JSON).getValues()[0];
+  const noReg = teks_(row[0]);
+  if (!noReg) return 0;
+
+  const r = regDariBaris_(row);
+  // jaga JSON tetap sama dengan status di kolom K (bila diedit manual)
+  const jsonBaru = JSON.stringify(r);
+  if (jsonBaru !== row[CONFIG.KOL_JSON - 1]) sheet.getRange(rowNum, CONFIG.KOL_JSON).setValue(jsonBaru);
+
+  hapusDariVerifikasi_(noReg);
+  if (r.status === 'verified') return tambahKeVerifikasi_(r, teks_(row[CONFIG.KOL_CATATAN - 1]));
+  return 0;
+}
+
+function tambahKeVerifikasi_(r, catatan) {
+  const sheetV = setupSheetVerifikasi_();
+  const v = r.verificationInfo || {};
+  const waktuVerif = v.verifiedAt || waktuSekarang_();
+  const baris = (r.sawaList || []).map((s, i) => [
+    r.regNo, waktuVerif, r.picName, r.whatsapp, r.nik, r.banjar, i + 1,
+    s.name, s.deathDate || '-', s.sawaStatus || '-', s.relation || '-',
+    s.packageName, Number(s.price) || 0, r.paymentMethod, v.officer || '-',
+    catatan || catatanDariReg_(r)
+  ]);
+  if (baris.length === 0) return 0;
+
+  const start = sheetV.getLastRow() + 1;
+  sheetV.getRange(start, 4, baris.length, 2).setNumberFormat('@');
+  sheetV.getRange(start, 1, baris.length, baris[0].length).setValues(baris)
+    .setVerticalAlignment('top').setWrap(true);
+  sheetV.getRange(start, 1, baris.length, 1).setFontWeight('bold').setHorizontalAlignment('center');
+  sheetV.getRange(start, 7, baris.length, 1).setHorizontalAlignment('center');
+  sheetV.getRange(start, 13, baris.length, 1).setNumberFormat('#,##0').setHorizontalAlignment('right');
+  return baris.length;
+}
+
+function hapusDariVerifikasi_(noReg) {
+  const sheetV = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(CONFIG.NAMA_SHEET_VERIFIKASI);
+  if (!sheetV) return;
+  const lastRow = sheetV.getLastRow();
+  if (lastRow <= 1) return;
+  const codes = sheetV.getRange(2, 1, lastRow - 1, 1).getValues().flat();
+  for (let i = codes.length - 1; i >= 0; i--) {
+    if (String(codes[i]).trim() === String(noReg).trim()) sheetV.deleteRow(i + 2);
+  }
+}
+
+/** Samakan Data_Terverifikasi dengan Data_Pendaftaran (tambah yang kurang, hapus yang sudah tidak sah). */
+function rekonsiliasi_() {
+  const sheet = setupDatabase();
+  const sheetV = setupSheetVerifikasi_();
+  const lastRow = sheet.getLastRow();
+
+  const verified = {};
+  if (lastRow > 1) {
+    sheet.getRange(2, 1, lastRow - 1, CONFIG.KOL_JSON).getValues().forEach((row, i) => {
+      if (TEKS_KE_STATUS[teks_(row[CONFIG.KOL_STATUS - 1])] === 'verified') {
+        verified[teks_(row[0])] = { r: regDariBaris_(row), catatan: teks_(row[CONFIG.KOL_CATATAN - 1]) };
+      }
+    });
+  }
+
+  const ada = {};
+  const lastV = sheetV.getLastRow();
+  if (lastV > 1) {
+    const codes = sheetV.getRange(2, 1, lastV - 1, 1).getValues().flat();
+    codes.forEach(c => { ada[String(c).trim()] = true; });
+    for (let i = codes.length - 1; i >= 0; i--) {
+      if (!verified[String(codes[i]).trim()]) sheetV.deleteRow(i + 2);
+    }
+  }
+
+  let sawaDitambah = 0;
+  Object.keys(verified).forEach(k => {
+    if (!ada[k]) sawaDitambah += tambahKeVerifikasi_(verified[k].r, verified[k].catatan);
+  });
+  return { jumlahTerverifikasi: Object.keys(verified).length, sawaDitambah: sawaDitambah };
+}
+
+/* ===== TRIGGER: perubahan status langsung di Spreadsheet (installable) ===== */
+function saatDiedit(e) {
+  try {
+    if (!e || !e.range) return;
+    const sheet = e.range.getSheet();
+    if (sheet.getName() !== CONFIG.NAMA_SHEET) return;
+    const k1 = e.range.getColumn(), k2 = k1 + e.range.getNumColumns() - 1;
+    const kena = (CONFIG.KOL_STATUS >= k1 && CONFIG.KOL_STATUS <= k2) ||
+                 (CONFIG.KOL_CATATAN >= k1 && CONFIG.KOL_CATATAN <= k2);
+    if (!kena) return;
+
+    const lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      const b1 = Math.max(e.range.getRow(), 2), b2 = e.range.getRow() + e.range.getNumRows() - 1;
+      for (let r = b1; r <= b2; r++) {
+        const sel = sheet.getRange(r, CONFIG.KOL_STATUS);
+        warnaiStatus_(sel, sel.getValue());
+        sinkronkanBaris_(sheet, r);
+      }
+    } finally {
+      lock.releaseLock();
+    }
+  } catch (err) {
+    console.error('saatDiedit: ' + err.message);
+  }
+}
+
+function pasangTrigger() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    if (t.getHandlerFunction() === 'saatDiedit') ScriptApp.deleteTrigger(t);
+  });
+  ScriptApp.newTrigger('saatDiedit').forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet()).onEdit().create();
+  SpreadsheetApp.getActiveSpreadsheet().toast('Sinkron otomatis dari Spreadsheet aktif.', 'Panitia Ngaben', 5);
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('⚙️ Panitia Ngaben')
+    .addItem('1. Sinkronkan sekarang (semua data)', 'sinkronkanSemua')
+    .addItem('2. Aktifkan sinkron otomatis (edit di sheet)', 'pasangTrigger')
+    .addToUi();
+}
+
+function sinkronkanSemua() {
+  const ui = SpreadsheetApp.getUi();
+  const lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(30000);
+    const sheetV = setupSheetVerifikasi_();
+    if (sheetV.getLastRow() > 1) sheetV.deleteRows(2, sheetV.getLastRow() - 1);
+    const h = rekonsiliasi_();
+    ui.alert('Hasil Sinkronisasi',
+      'Pendaftar berstatus "Terverifikasi": ' + h.jumlahTerverifikasi +
+      '\nBaris Sawa dimasukkan ke ' + CONFIG.NAMA_SHEET_VERIFIKASI + ': ' + h.sawaDitambah,
+      ui.ButtonSet.OK);
+  } catch (err) {
+    ui.alert('Gagal: ' + err.message);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ============================== UTILITAS ================================== */
+function waktuSekarang_() {
+  return Utilities.formatDate(new Date(), 'Asia/Jakarta', 'dd/MM/yyyy HH:mm:ss') + ' WIB';
+}
+
+function warnaiStatus_(cell, statusTeks) {
+  cell.setHorizontalAlignment('center').setFontWeight('bold');
+  if (statusTeks === 'Terverifikasi') cell.setBackground('#DCFCE7').setFontColor('#166534');
+  else if (statusTeks === 'Ditolak') cell.setBackground('#FEE2E2').setFontColor('#991B1B');
+  else cell.setBackground('#FEF3C7').setFontColor('#92400E');
+}
+
+function formatRupiah_(angka) {
+  return String(Math.round(Number(angka) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+}
